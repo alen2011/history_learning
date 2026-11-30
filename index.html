@@ -69,6 +69,7 @@ let queue = [];
 let index = 0;
 let selected = new Set();
 let result = null;
+let retrying = false;
 let mode = 'new';
 const storageError = message => {
   el('storage').hidden = !message;
@@ -96,7 +97,7 @@ try {
 function save() {
   state.view = {
     source:el('source').value, chapter:el('chapter').value, type:el('type').value,
-    mode, id:queue[index]?.id, position:index, selected:[...selected].join(''), graded:!!result
+    mode, id:queue[index]?.id, position:index, selected:[...selected].join(''), graded:!!result, retrying
   };
   try {
     localStorage.setItem(storageKey, JSON.stringify(state));
@@ -143,7 +144,7 @@ function rebuild(preferredId, resume) {
   document.querySelectorAll('[data-mode]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
   let position = queue.findIndex(item => item.id === preferredId);
   // A submission can remove the current question from this mode's filter.
-  if (position < 0 && resume && Number.isInteger(resume.position) && mode !== 'pending') {
+  if (position < 0 && resume && (mode === 'new' || (mode !== 'pending' && Number.isInteger(resume.position)))) {
     const current = bank.find(item => item.id === preferredId);
     if (current?.a && matches(current) && state.history[current.id]) {
       if (mode === 'new') {
@@ -156,23 +157,23 @@ function rebuild(preferredId, resume) {
       queue.splice(position, 0, current);
     }
   }
-  if (position < 0 && resume && mode === 'new' && state.history[preferredId]) {
-    const bankPosition = bank.findIndex(item => item.id === preferredId);
-    const laterIds = new Set(bank.slice(bankPosition + 1).map(item => item.id));
-    position = queue.findIndex(item => laterIds.has(item.id));
-  }
   go(position, false, resume);
 }
-function go(position, focus = true, resume) {
+function go(position, focus = true, resume, retry = false) {
   index = Math.max(0, Math.min(position, queue.length - 1));
   const item = queue[index];
-  const savedSelection = item?.a && item.id === resume?.id && typeof resume.selected === 'string'
-    ? [...resume.selected].filter(letter => /^[A-E]$/.test(letter) && item.o[letter.charCodeAt(0)-65])
+  const entry = item?.a ? state.history[item.id] : null;
+  const savedView = item && item.id === resume?.id ? resume : null;
+  retrying = !!entry && (retry || savedView?.retrying === true);
+  const savedLetters = entry && !retrying
+    ? entry.selected ?? (savedView?.graded ? savedView.selected : '')
+    : savedView?.selected;
+  const letters = typeof savedLetters === 'string'
+    ? [...savedLetters].filter(letter => /^[A-E]$/.test(letter) && item?.o[letter.charCodeAt(0)-65])
     : [];
-  selected = new Set(item?.t === '多选' ? savedSelection : savedSelection.slice(0, 1));
-  result = resume?.graded === true && selected.size && state.history[item.id]
-    ? {correct:[...selected].sort().join('') === item.a}
-    : null;
+  selected = new Set(item?.t === '多选' ? letters : letters.slice(0, 1));
+  // Older records tracked the latest outcome through the correctness streak.
+  result = entry && !retrying ? {correct:entry.streak > 0} : null;
   render();
   if (!resume) save();
   if (focus) el('question').focus();
@@ -230,7 +231,9 @@ function renderMap() {
 function render() {
   const item = queue[index];
   el('question').textContent = item?.q || '当前筛选范围没有题目';
-  el('meta').textContent = item ? [index+1+'/'+queue.length,item.src,chapters[item.c],item.id,item.t,item.note].filter(Boolean).join(' · ') : '';
+  const entry = item && state.history[item.id];
+  const status = entry ? (retrying ? '重做中' : entry.wrong ? '已作答 · 错题' : '已作答') : '';
+  el('meta').textContent = item ? [index+1+'/'+queue.length,item.src,chapters[item.c],item.id,item.t,status,item.note].filter(Boolean).join(' · ') : '';
   el('prev').disabled = index <= 0;
   el('next').disabled = index >= queue.length - 1;
   el('retry').hidden = !result;
@@ -239,7 +242,6 @@ function render() {
   el('submit').textContent = result ? (index < queue.length-1?'下一题':'本组最后一题') : '提交答案';
   el('submit').disabled = result ? index >= queue.length-1 : selected.size === 0;
   el('feedback').hidden = !result && !item;
-  const entry = item && state.history[item.id];
   el('feedback').textContent = result ? (result.correct?'答对了':'答错了') + ' · 原卷答案 ' +
     [...item.a].map(x => (item.t==='判断'?'':x+' ')+item.o[x.charCodeAt(0)-65]).join('、') +
     '\n下次复习 ' + new Date(entry.due).toLocaleString('zh-CN',{hour12:false}) :
@@ -283,8 +285,10 @@ function submit() {
   }
   const item = queue[index];
   if (!item?.a || !selected.size) return;
-  const correct = [...selected].sort().join('') === item.a;
-  state.history[item.id] = review(state.history[item.id],correct,Date.now());
+  const answer = [...selected].sort().join('');
+  const correct = answer === item.a;
+  state.history[item.id] = {...review(state.history[item.id],correct,Date.now()),selected:answer};
+  retrying = false;
   result = {correct};
   save();
   render();
@@ -293,7 +297,7 @@ function submit() {
 el('prev').onclick = () => go(index-1);
 el('next').onclick = () => go(index+1);
 el('submit').onclick = submit;
-el('retry').onclick = () => go(index);
+el('retry').onclick = () => go(index, true, null, true);
 el('refresh').onclick = () => rebuild(queue[index]?.id);
 for (const id of ['source','chapter','type']) el(id).onchange = () => rebuild();
 el('modes').addEventListener('click',event => {
