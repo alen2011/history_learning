@@ -94,7 +94,10 @@ try {
   storageError('无法读取本地进度。可以导入此前导出的进度。');
 }
 function save() {
-  state.view = {source:el('source').value,chapter:el('chapter').value,type:el('type').value,mode,id:queue[index]?.id};
+  state.view = {
+    source:el('source').value, chapter:el('chapter').value, type:el('type').value,
+    mode, id:queue[index]?.id, position:index, selected:[...selected].join(''), graded:!!result
+  };
   try {
     localStorage.setItem(storageKey, JSON.stringify(state));
     storageError('');
@@ -117,7 +120,7 @@ function syncView() {
     if (Array.from(select.options).some(o => o.value === value)) select.value = value;
   }
   mode = ['all','new','done','wrong','due','pending'].includes(state.view.mode) ? state.view.mode : 'new';
-  rebuild(state.view.id);
+  rebuild(state.view.id, state.view);
 }
 function matches(item, filterChapter = true) {
   const src = el('source').value;
@@ -126,7 +129,7 @@ function matches(item, filterChapter = true) {
   return (src === '全部题库' || item.src === src) && (!filterChapter || chapter === '' || item.c === Number(chapter)) &&
     (type === '全部题型' || (type === '选择题' && item.t !== '判断') || type === item.t);
 }
-function rebuild(preferredId) {
+function rebuild(preferredId, resume) {
   const now = Date.now();
   queue = bank.filter(item => {
     if (!matches(item)) return false;
@@ -138,14 +141,40 @@ function rebuild(preferredId) {
   });
   if (mode === 'due') queue.sort((a,b) => Number(state.history[b.id].wrong) - Number(state.history[a.id].wrong) || state.history[a.id].due - state.history[b.id].due);
   document.querySelectorAll('[data-mode]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
-  go(Math.max(0, queue.findIndex(item => item.id === preferredId)), false);
+  let position = queue.findIndex(item => item.id === preferredId);
+  // A submission can remove the current question from this mode's filter.
+  if (position < 0 && resume && Number.isInteger(resume.position) && mode !== 'pending') {
+    const current = bank.find(item => item.id === preferredId);
+    if (current?.a && matches(current) && state.history[current.id]) {
+      if (mode === 'new') {
+        const laterIds = new Set(bank.slice(bank.indexOf(current) + 1).map(item => item.id));
+        position = queue.findIndex(item => laterIds.has(item.id));
+        if (position < 0) position = queue.length;
+      } else {
+        position = Math.max(0, Math.min(resume.position, queue.length));
+      }
+      queue.splice(position, 0, current);
+    }
+  }
+  if (position < 0 && resume && mode === 'new' && state.history[preferredId]) {
+    const bankPosition = bank.findIndex(item => item.id === preferredId);
+    const laterIds = new Set(bank.slice(bankPosition + 1).map(item => item.id));
+    position = queue.findIndex(item => laterIds.has(item.id));
+  }
+  go(position, false, resume);
 }
-function go(position, focus = true) {
+function go(position, focus = true, resume) {
   index = Math.max(0, Math.min(position, queue.length - 1));
-  selected = new Set();
-  result = null;
+  const item = queue[index];
+  const savedSelection = item?.a && item.id === resume?.id && typeof resume.selected === 'string'
+    ? [...resume.selected].filter(letter => /^[A-E]$/.test(letter) && item.o[letter.charCodeAt(0)-65])
+    : [];
+  selected = new Set(item?.t === '多选' ? savedSelection : savedSelection.slice(0, 1));
+  result = resume?.graded === true && selected.size && state.history[item.id]
+    ? {correct:[...selected].sort().join('') === item.a}
+    : null;
   render();
-  save();
+  if (!resume) save();
   if (focus) el('question').focus();
 }
 function renderStats() {
@@ -237,6 +266,7 @@ function choose(letter, focus = false) {
   if (selected.has(letter)) selected.delete(letter);
   else selected.add(letter);
   render();
+  save();
   if (focus) el('choices').children[letter.charCodeAt(0)-65].focus();
 }
 function review(previous, correct, now) {
@@ -298,6 +328,7 @@ el('import').onchange = async event => {
     if (!confirm('用备份中的进度覆盖当前进度？')) return;
     state = imported;
     syncView();
+    save();
   } catch {
     storageError('导入失败。请选择本工具导出的 JSON 进度文件。');
   } finally {
